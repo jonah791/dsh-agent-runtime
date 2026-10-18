@@ -17,7 +17,7 @@
 import type { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { spawn, execFile, type ChildProcess } from 'node:child_process'
-import { existsSync, writeFileSync, mkdirSync, appendFileSync, statSync, truncateSync } from 'node:fs'
+import { existsSync, writeFileSync, mkdirSync, appendFileSync, statSync, truncateSync, openSync, closeSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import net from 'node:net'
 import { buildLaunchCmd, discoverBin, isDshWebCommandLine, parsePortOwner } from './pure.ts'
@@ -33,6 +33,43 @@ export function writeWebLog(dshHome: string, stream: 'out' | 'err', chunk: Buffe
     if (existsSync(file) && statSync(file).size > WEB_LOG_MAX_BYTES) truncateSync(file, Math.floor(WEB_LOG_MAX_BYTES / 2))
     appendFileSync(file, '[' + new Date().toISOString() + ' ' + stream + '] ' + chunk.toString('utf8'))
   } catch { /* 转存失败不影响主流程 */ }
+}
+
+/**
+ * Open the web log for **inheritance by the child** (2026-10-18 structural fix).
+ *
+ * Why this exists — the incident that made it necessary:
+ *   `spawn(..., { stdio: ['ignore', 'pipe', 'pipe'] })` gives the web process a stdout that
+ *   is a *pipe whose read end lives inside the watch process*. When watch dies, the read end
+ *   disappears; the next write by web gets EPIPE and Node kills the process. Measured with a
+ *   minimal fixture (parent spawns child with piped stdio, parent exits, child writes every
+ *   300 ms): **the child died with the parent, never reached its 8 s marker**.
+ *   ⇒ guardian and web were not "guardian + guarded", they were a *symbiont pair*: the
+ *   guardian dying guaranteed the web dying within one log write. That is why both vanished
+ *   together on 2026-10-18 and why nothing came back for 10 h 46 m.
+ *
+ * The fix: hand the child a real file descriptor instead of a pipe. The fd stays valid no
+ * matter who exits, so a dead guardian no longer takes the web with it — the web keeps
+ * serving, and the independent watchdog (`scripts/keepalive-watchdog.mjs`) reports the
+ * missing guardian, which is exactly the `degraded` state it was built to catch.
+ *
+ * Truncation moves from per-chunk (`writeWebLog`) to per-spawn: chunks never pass through
+ * this process any more, so the only safe moment to bound the file is before handing it out.
+ *
+ * @returns an open fd number, or null when the log cannot be opened (spawn then falls back
+ *          to piping — degraded but functional, and the old EPIPE coupling returns, which is
+ *          strictly better than failing to start the web at all).
+ */
+function openWebLogFd(dshHome: string): number | null {
+  try {
+    const dir = dshHome || process.cwd()
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, '.watch-web.log')
+    if (existsSync(file) && statSync(file).size > WEB_LOG_MAX_BYTES) truncateSync(file, Math.floor(WEB_LOG_MAX_BYTES / 2))
+    return openSync(file, 'a')
+  } catch {
+    return null
+  }
 }
 
 export const name = 'agent-runtime'
@@ -203,13 +240,63 @@ export function apply(ctx: Context, config: Config): void {
         }
         logger.info('启动 web: ' + cmd.join(' ') + '（cwd=' + ws + '）...')
         let child: ChildProcess
+        // 2026-10-18 结构修复：优先把日志文件 fd 直接交给子进程，而不是给它一根
+        // 「读端在本进程里」的管道。理由见 openWebLogFd() 的注释（守护一死，管道
+        // 读端消失，web 下一次写 stdout 就 EPIPE 崩掉——已用最小夹具实测）。
+        // fd 打不开时退回管道：功能可用，但旧耦合随之回来（严格优于起不来服务）。
+        const logFd = openWebLogFd(dshHome)
+        const piped = logFd === null
         try {
           const env = { ...process.env, NODE_USE_ENV_PROXY: '1' }
-          child = spawn(cmd[0] ?? 'node', cmd.slice(1), { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'], shell: cmd[0] === 'npx', env })
+          child = spawn(cmd[0] ?? 'node', cmd.slice(1), {
+            cwd: ws,
+            stdio: piped ? ['ignore', 'pipe', 'pipe'] : ['ignore', logFd, logFd],
+            shell: cmd[0] === 'npx',
+            env,
+            // 子进程自成进程组：父进程被 TerminateProcess 时不会被连带清理，
+            // 也不会因为共享控制台/作业对象而一起消失。
+            detached: !piped,
+            windowsHide: true,
+          })
         } catch (err) {
           logger.error('spawn 抛错: ' + String(err))
+          if (logFd !== null) { try { closeSync(logFd) } catch { /* 忽略 */ } }
           resolvePromise(null)
           return
+        }
+        if (logFd !== null) {
+          // 父进程留着 fd 只会泄漏句柄；子进程已经继承了自己的副本。
+          try { closeSync(logFd) } catch { /* 忽略 */ }
+        }
+        // fd 模式下没有 stdout 流（日志由子进程直接写文件），此时用一个轮询器从
+        // 日志尾部补抓认证 URL——保住 `.web-url` 这条下游依赖（login 脚本/爱丽丝读它）。
+        if (!piped) {
+          const grabUrl = (): boolean => {
+            try {
+              const file = join(dshHome || process.cwd(), '.watch-web.log')
+              if (!existsSync(file)) return false
+              const size = statSync(file).size
+              const start = Math.max(0, size - 64 * 1024)
+              const fd = openSync(file, 'r')
+              const buf = Buffer.alloc(size - start)
+              try { readSync(fd, buf, 0, buf.length, start) } finally { closeSync(fd) }
+              const hits = [...buf.toString('utf8').matchAll(/dsh web:\s*(\S+)/g)]
+              const url = hits.length > 0 ? hits[hits.length - 1]?.[1] : undefined
+              if (!url) return false
+              mkdirSync(dshHome, { recursive: true })
+              writeFileSync(join(dshHome, '.web-url'), url, 'utf8')
+              logger.info('已捕获 web 认证 URL -> ' + join(dshHome, '.web-url') + '（日志轮询）')
+              try { appendFileSync(join(dshHome, '.watch-events.log'), '[' + new Date().toISOString() + '] web 认证 URL 已捕获（日志轮询）\n') } catch { /* 忽略 */ }
+              return true
+            } catch { return false }
+          }
+          let tries = 0
+          const timer = setInterval(() => {
+            tries += 1
+            if (grabUrl() || tries >= 30) clearInterval(timer)
+          }, 1000)
+          // 定时器不得拖住事件循环：guardian 退出时不该被它卡住
+          timer.unref?.()
         }
         child.stdout?.on('data', (d: Buffer) => {
           // 捕获 web 打印的带 token 认证 URL（dsh web: http://.../?token=...）→ 写 .web-url 供登录脚本/爱丽丝读取

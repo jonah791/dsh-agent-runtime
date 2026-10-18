@@ -79,3 +79,42 @@ test('仓库卫生：tests 目录不残留临时夹具（观测用例全在 os.t
   const files = readdirSync(join(root, 'tests'))
   assert.deepEqual(files.filter((f) => f.startsWith('.') || f.endsWith('.tmp')), [])
 })
+
+/**
+ * 2026-10-18 结构事故守门：**web 的 stdout 不得是一根读端在本进程里的管道**。
+ *
+ * 事故形状（已用最小夹具实测）：父进程 spawn 子进程时用 `stdio: [..., 'pipe', 'pipe']`，
+ * 父进程退出后，子进程下一次写 stdout 就 EPIPE 崩掉——子进程连 8 秒的 marker 都没写到。
+ * ⇒ 守护与 web 成了共生体：守护一死，web 必死。这正是 10-18 两个进程同时消失、
+ * 10 h 46 m 无人知的机制根因。
+ *
+ * 修法：把日志文件 fd 直接交给子进程（+ detached），fd 与父进程生命周期无关。
+ * 本测试守的就是「不许改回管道」。检测器是源码级的：改回 pipe 但忘了这件事，这里会红。
+ */
+function usesPipedWebStdio(source) {
+  // 命中「stdio 直接写死 pipe」且该文件里没有 fd 路径 ⇒ 视为回退
+  const spawnBlock = source.slice(source.indexOf('const spawnWeb'), source.indexOf('const waitPortFree'))
+  const hardcodesPipe = /stdio:\s*\[\s*'ignore'\s*,\s*'pipe'\s*,\s*'pipe'\s*\]/.test(spawnBlock)
+  const hasFdPath = /openWebLogFd\s*\(/.test(spawnBlock) && /stdio:\s*piped\s*\?/.test(spawnBlock)
+  return hardcodesPipe && !hasFdPath
+}
+
+test('生命周期解耦：web 的 stdio 不得写死 pipe（应走 fd + detached），否则守护一死 web 必死', () => {
+  assert.equal(
+    usesPipedWebStdio(indexSrc),
+    false,
+    'spawnWeb 不得把 web 的 stdout 接成读端在守护进程里的管道——守护退出会让 web 在下一次写日志时 EPIPE 崩溃',
+  )
+  assert.match(indexSrc, /detached:\s*!piped/, '子进程必须自成进程组，避免被父进程终止连带清理')
+  assert.match(indexSrc, /function openWebLogFd/, '必须有把日志 fd 交给子进程的实现')
+})
+
+test('生命周期解耦·尸体样本：修前的纯 pipe 写法必须被检测器抓到', () => {
+  const corpse = [
+    'const spawnWeb = (ws) => {',
+    "  child = spawn(cmd[0] ?? 'node', cmd.slice(1), { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'], shell: false, env })",
+    '}',
+    'const waitPortFree = async () => {}',
+  ].join('\n')
+  assert.equal(usesPipedWebStdio(corpse), true, '尸体样本必须被抓出——否则这个守门是空的')
+})

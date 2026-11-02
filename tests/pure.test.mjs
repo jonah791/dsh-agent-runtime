@@ -81,14 +81,40 @@ test('parsePortOwner: 正常路径——取 LISTENING 行的 pid', () => {
   assert.equal(parsePortOwner(out, 5432), 4321)
 })
 
-test('parsePortOwner: 失败/退化路径——空输出 / 无匹配 / 端口不符 / 非 LISTENING / 畸形 pid → null', () => {
+test('parsePortOwner: 失败/退化路径——空输出 / 端口不符 / 非监听状态 / 畸形 pid → null', () => {
   assert.equal(parsePortOwner('', 3080), null)
   assert.equal(parsePortOwner('TCP    127.0.0.1:9999   0.0.0.0:0   LISTENING   5', 3080), null, '端口不符')
-  assert.equal(parsePortOwner('  TCP    127.0.0.1:3080   0.0.0.0:0   ESTABLISHED   5', 3080), null, '非 LISTENING 不算占用者')
+  assert.equal(parsePortOwner('  TCP    127.0.0.1:3080   0.0.0.0:0   ESTABLISHED   5', 3080), null, 'ESTABLISHED 即便 Foreign 是通配也不算监听者')
   assert.equal(parsePortOwner('  TCP    127.0.0.1:30800  0.0.0.0:0   LISTENING   5', 3080), null, '端口号不得前缀匹配（30800 ≠ 3080）')
-  assert.equal(parsePortOwner('  TCP    0.0.0.0:3080   0.0.0.0:0   LISTENING   5', 3080), null, '只认 127.0.0.1 绑定（现状语义）')
   assert.equal(parsePortOwner('  TCP    127.0.0.1:3080   0.0.0.0:0   LISTENING   abc', 3080), null, 'pid 非数字')
-  assert.equal(parsePortOwner('  TCP    [::1]:3080    [::]:0   LISTENING   5', 3080), null, 'IPv6 行不匹配（现状语义）')
+  assert.equal(parsePortOwner('  TCP    127.0.0.1:3080   0.0.0.0:0   LISTENING   0', 3080), 0, 'pid=0 是合法读数（与 null「不知道」不得混淆）')
+  assert.equal(parsePortOwner('  TCP    127.0.0.1:3080   127.0.0.1:7102   ESTABLISHED   24340', 3080), null, '客户端连接（Foreign 非通配）不匹配')
+})
+
+test('parsePortOwner: 绑定地址不作为判据——0.0.0.0 / IPv6 监听同样是占用者（2026-10-30 放宽）', () => {
+  // 旧语义只认 127.0.0.1，会把绑 0.0.0.0 或 IPv6 的 web 判成「端口没人占」⇒ 不 kill 就 spawn。
+  assert.equal(parsePortOwner('  TCP    0.0.0.0:3080   0.0.0.0:0   LISTENING   5', 3080), 5)
+  assert.equal(parsePortOwner('  TCP    [::]:3080    [::]:0   LISTENING   7', 3080), 7)
+  assert.equal(parsePortOwner('  TCP    [::1]:3080    [::]:0   LISTENING   9', 3080), 9)
+})
+
+test('parsePortOwner: 状态不是 LISTENING 时降级（2026-10-30 实测：本机 web 报 CLOSED）', () => {
+  // 现场：web 正常服务，netstat 却报 CLOSED。旧实现返回 null ⇒ 守护以为端口空着
+  // ⇒ 不 kill 就 spawn ⇒ 新 web 端口冲突退出，而日志与工具读数全都显示「已重启」。
+  const live = [
+    '  TCP    127.0.0.1:3080         0.0.0.0:0              CLOSED          24340',
+    '  TCP    127.0.0.1:3080         127.0.0.1:7102         ESTABLISHED     24340',
+    '  TCP    127.0.0.1:3080         127.0.0.1:2331         TIME_WAIT       0',
+  ].join('\r\n')
+  assert.equal(parsePortOwner(live, 3080), 24340, 'CLOSED 但 Foreign 通配 ⇒ 仍是监听 socket')
+})
+
+test('parsePortOwner: LISTENING 优先于 CLOSED（两种行同时存在时取权威的那个）', () => {
+  const out = [
+    '  TCP    127.0.0.1:3080   0.0.0.0:0   CLOSED      111',
+    '  TCP    127.0.0.1:3080   0.0.0.0:0   LISTENING   222',
+  ].join('\n')
+  assert.equal(parsePortOwner(out, 3080), 222)
 })
 
 test('parsePortOwner: 「不知道」与「知道」可区分——null vs 0 不得混淆', () => {

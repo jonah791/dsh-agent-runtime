@@ -192,19 +192,29 @@ export function apply(ctx: Context, config: Config): void {
   const portOwnerPid = async (): Promise<number | null> => {
     try {
       const out = await new Promise<string>((resolvePromise, reject) => {
-        execFile('netstat', ['-ano'], { timeout: 5000 }, (err, stdout) => {
+        execFile('netstat', ['-ano'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
           if (err) reject(err); else resolvePromise(stdout)
         })
       })
       return parsePortOwner(out, port)
-    } catch { /* 忽略 */ }
+    } catch (err) {
+      // ⚠ 不许静默（2026-10-31 事故）。本函数返回 null 的语义是「端口无人占用」，
+      //   而调用方据此**跳过 kill 直接 spawn**。若这里是「查不到」而非「真的空闲」，
+      //   两者在日志里完全同形 ⇒ 新 web 撞端口退出、守护却报「已重启」、配置不生效，
+      //   且没有任何一处读数报警（实测：从「租约持有」到「web 已拉起」只花 461ms，
+      //   远短于一次 netstat 往返，说明这次调用当场失败了）。⇒ 失败必须留证。
+      logger.warn(
+        'portOwnerPid 失败（端口 ' + String(port) + ' 归属未知，调用方将按「空闲」处理）: '
+        + (err as Error).message,
+      )
+    }
     return null
   }
 
   const isDshWebProcess = async (pid: number): Promise<boolean> => {
     try {
       const out = await new Promise<string>((resolvePromise, reject) => {
-        execFile('powershell', ['-NoProfile', '-Command', "(Get-CimInstance Win32_Process -Filter 'ProcessId = " + pid + "').CommandLine"], { timeout: 8000 }, (err, stdout) => {
+        execFile('powershell', ['-NoProfile', '-Command', "(Get-CimInstance Win32_Process -Filter 'ProcessId = " + pid + "').CommandLine"], { timeout: 8000, windowsHide: true }, (err, stdout) => {
           if (err) reject(err); else resolvePromise(stdout)
         })
       })
@@ -216,7 +226,7 @@ export function apply(ctx: Context, config: Config): void {
     try {
       if (process.platform === 'win32') {
         await new Promise<void>((resolvePromise) => {
-          execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 8000 }, () => resolvePromise())
+          execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 8000, windowsHide: true }, () => resolvePromise())
         })
       } else {
         process.kill(pid)

@@ -51,16 +51,46 @@ export function buildLaunchCmd(configLaunchCmd: readonly string[], bin: string, 
 }
 
 /**
- * 从 `netstat -ano` 输出解析占用 `127.0.0.1:<port>` 且处于 LISTENING 的 pid。
+ * 从 `netstat -ano` 输出解析占用 `<host>:<port>` 的监听进程 pid。
  * 找不到 → null（**「不知道谁占着」必须与「知道」可区分**：单点所有权纪律 §5.19 的取证面）。
+ *
+ * 判据是 **Foreign = 0.0.0.0:0 / [::]:0**（监听 socket 的特征），不是状态字面值。
+ *
+ * 为什么改（2026-10-30 实测 · 本机 Windows）：
+ * web 正在正常服务 3080，而 `netstat -ano` 报的是
+ *   `TCP  127.0.0.1:3080  0.0.0.0:0  CLOSED  24340`
+ * ——状态是 **CLOSED**，不是 LISTENING。旧实现只认 LISTENING，于是永远返回 null，
+ * 守护据此认为「端口空着」⇒ **不 kill 就 spawn** ⇒ 新 web 因端口冲突立刻退出，
+ * 而 watch 日志、`plugin_boot_status`、工具返回值**全都显示「已重启」**。
+ * 表现是：改完插件重启，代码不生效，且没有任何一处读数报警。
+ *
+ * 保留 LISTENING 优先（正常机器上它仍权威），CLOSED 等其它状态作降级；
+ * 两者都要求 Foreign 是本机通配地址，因此不会把「客户端连接」误判成监听者。
  */
 export function parsePortOwner(stdout: string, port: number): number | null {
-  const re = new RegExp('TCP\\s+127\\.0\\.0\\.1:' + port + '\\s+0\\.0\\.0\\.0:0\\s+LISTENING\\s+(\\d+)')
-  for (const line of String(stdout).split(/\r?\n/)) {
-    const m = line.trim().match(re)
-    if (m && m[1]) return Number(m[1])
+  const lineRe = /^TCP\s+(\S+):(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$/
+  const listenerForeign = /^(?:0\.0\.0\.0|\[::\]|\[::1\]):0$/
+  let fallback: number | null = null
+  for (const raw of String(stdout).split(/\r?\n/)) {
+    const m = raw.trim().match(lineRe)
+    if (!m) continue
+    const localPort = m[2]
+    const foreign = m[3]
+    const state = m[4]
+    const pidText = m[5]
+    if (localPort === undefined || foreign === undefined || state === undefined || pidText === undefined) continue
+    if (Number(localPort) !== port) continue
+    if (!listenerForeign.test(foreign)) continue
+    // 只接受这两种状态：LISTENING 是常态，CLOSED 是实测到的本机异常形态。
+    // ESTABLISHED / SYN_SENT 之类即便 Foreign 是通配也不看作监听者——判据宁窄勿宽。
+    if (state !== 'LISTENING' && state !== 'CLOSED') continue
+    const pid = Number(pidText)
+    // pid=0 是**合法读数**（系统占位），不是「不知道」——null 与 0 不得混淆。
+    if (!Number.isFinite(pid)) continue
+    if (state === 'LISTENING') return pid
+    if (fallback === null) fallback = pid
   }
-  return null
+  return fallback
 }
 
 /**

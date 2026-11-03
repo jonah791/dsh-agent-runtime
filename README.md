@@ -14,7 +14,7 @@
   <a href="https://github.com/jonah791/dsh-agent-runtime"><img src="https://img.shields.io/badge/version-0.1.0-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-22%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-27%20passed-brightgreen" alt="tests">
 </p>
 
 **一句话**：守护体系的**事实来源层**——一处发现运行时环境（bin / profile / port / `DSH_HOME` / workspace），一处提供进程原语（拉起 / 停止 / 查端口归属 / 判进程身份）。

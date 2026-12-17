@@ -51,7 +51,7 @@ cordis（watch profile）─ insert id=agent-agent-runtime ─► dsh-agent-runt
 - **I3 提供者无依赖**：`export const inject = []`，apply 不依赖其他服务即可完成 provide。
 - **I4 load 时快照**：除 `bin`（`resolve()` 可重解析）外，其余环境项在 apply 时确定、运行期不变（改这些须重启 watch）。
 - **I5 观测不反噬**：`writeWebLog` 全包 try/catch，写盘失败不影响主流程。
-- **I6 认证 URL 捕获**：子进程 stdout 出现 `dsh web: <url>` → 写 `.web-url` 并追加 `.watch-events.log`「web 认证 URL 已捕获」。
+- **I6 认证 URL 捕获**：只认**本次 spawn 前日志字节基线之后追加的完整行**里出现的 `dsh web: <url>` → 写 `.web-url` 并追加 `.watch-events.log`「web 认证 URL 已捕获」。旧进程留在同一日志里的 URL 绝不参与；半截 token 不写盘。
 
 ## 4 · 契约
 
@@ -107,7 +107,7 @@ cordis（watch profile）─ insert id=agent-agent-runtime ─► dsh-agent-runt
 | 2 | `inject` 为空数组，apply 不因缺服务抛错 | `src/index.ts:37`（`export const inject = [] as const`） | ✔ 静态已核对（源码逐字） |
 | 3 | 服务 id 是 `agentRuntime` 而非 `runtime` | `src/index.ts:152`；消费者 `dsh-agent-sentinel/src/index.ts:86` | ✔ 静态已核对 |
 | 4 | bin 未发现时 `spawnWeb` 返回 `null` 而不抛错 | 纯逻辑侧：`npm test` → `buildLaunchCmd: 失败路径——bin 未发现 → 空数组`（空命令 = 明确「不能拉起」）；接线层 `spawnWeb` 见空命令即 `logger.error` + `resolve(null)` | ✔ 纯逻辑已实测（2026-09-14）；接线层待集成（U8） |
-| 5 | 捕获 web 认证 URL 并落盘 | 重启 web 后 `.web-url` 匹配 `http://…?token=…`，`.watch-events.log` 追加 `web 认证 URL 已捕获` | 待验收 |
+| 5 | 捕获**本次新进程**的认证 URL 并落盘 | 连续重启两次后 `.web-url` 的 token 与本次 spawn 后日志新行一致（仅 mtime 前进不算）；旧 token 换 cookie 得 401，新 token 得 302 | 事故复现于 2026-12-17；回归测试 `findWebUrlInLog` |
 | 6 | `.watch-web.log` 超 2MB 时截半后继续追加 | `npm test` → `观测不反噬②`：预置 2MB+10B 文件 → `writeWebLog` 后 `size < 2MB` 且新内容可见 | ✔ 已实测（2026-09-14，离线夹具） |
 | 7 | `portOwnerPid()` 只认 `127.0.0.1:<port> … LISTENING` 行 | `npm test` → `parsePortOwner` 6 条退化用例（端口前缀不匹配 / 非 LISTENING / IPv6 / pid 非数字 / 端口不符 → `null`） | ✔ 已实测（2026-09-14，纯解析层） |
 | 8 | `killWeb` 对已退出 PID 返回 `true`、对杀不掉的 PID ~6s 后返回 `false` | 对已退出 PID 调 `killWeb(pid)` 断言 `true` | 待验收（进程级，离线夹具不适合） |

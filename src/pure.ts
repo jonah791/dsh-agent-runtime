@@ -104,3 +104,23 @@ export function isDshWebCommandLine(out: string): boolean {
   const s = String(out)
   return (/bin\.js/.test(s) && /\bweb\b/.test(s)) || /@deepseek-ai\/dsh/.test(s)
 }
+
+/**
+ * 从日志文本中取最后一条**完整行**的 web 认证 URL。
+ *
+ * `fromOffset` 是本次 spawn 前日志的字节基线：旧进程的 URL 绝不能作为新进程的凭据。
+ * 2026-12-17 事故：日志按 fd 追加、跨重启不截断，旧实现每 1s 看「最后 64KB」并取最后
+ * 一个 `dsh web:`；第二次重启首个轮询先读到上一进程的 token 就停下，`.web-url` 永远
+ * 停在旧值，lifecycle 用旧 token 换 cookie 连续 401，181s 后宣告未能唤醒。
+ *
+ * 只认完整行（有换行符）：stdout 可能分块，半截 token 写进 `.web-url` 比旧值还坏。
+ */
+export function findWebUrlInLog(text: string, fromOffset = 0): string | undefined {
+  const start = Math.max(0, Math.min(fromOffset, text.length))
+  const fresh = text.slice(start)
+  const lastNewline = fresh.lastIndexOf('\n')
+  if (lastNewline < 0) return undefined
+  const complete = fresh.slice(0, lastNewline + 1)
+  const hits = [...complete.matchAll(/dsh web:\s*(\S+)/g)]
+  return hits.length > 0 ? hits[hits.length - 1]?.[1] : undefined
+}

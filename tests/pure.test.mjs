@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import {
-  binCandidates, buildLaunchCmd, discoverBin, isDshWebCommandLine, parsePortOwner,
+  binCandidates, buildLaunchCmd, discoverBin, findWebUrlInLog, isDshWebCommandLine, parsePortOwner,
 } from '../lib/pure.js'
 
 const HOME = join('/home', 'dsh')
@@ -138,4 +138,19 @@ test('isDshWebCommandLine: 文档化 quirk——`bin\\.js` 是子串匹配（myb
   // 本用例把现状钉住，风险登记在 docs/semantic.md §10。
   assert.equal(isDshWebCommandLine('node /opt/mybin.js --mode web'), true)
   assert.equal(isDshWebCommandLine('pwsh -c "echo web"'), false, '光有 web 不算（还须 bin.js 或 @deepseek-ai/dsh）')
+})
+
+test('findWebUrlInLog: 只认 spawn 基线之后追加的 token，上一进程旧值不得复活（2026-12-17 事故）', () => {
+  const oldPart = '[2026-12-17T08:32:44Z out] dsh web: http://127.0.0.1:3080/?token=OLD_TOKEN_AAAAAAAA\n'
+  const newPart = '[dsh-agent-runtime] booting\n[2026-12-17T08:35:00Z out] dsh web: http://127.0.0.1:3080/?token=NEW_TOKEN_BBBBBBBB\n'
+  assert.equal(findWebUrlInLog(oldPart + newPart, Buffer.byteLength(oldPart)), 'http://127.0.0.1:3080/?token=NEW_TOKEN_BBBBBBBB')
+  const staleOnly = findWebUrlInLog(oldPart + '[dsh-agent-runtime] booting\n', Buffer.byteLength(oldPart))
+  assert.equal(staleOnly, undefined, '新进程尚未打印 URL 时必须返回空，不能拿旧行顶替')
+})
+
+test('findWebUrlInLog: 半截 token 不写盘；同段多条取最后一条完整行', () => {
+  assert.equal(findWebUrlInLog('dsh web: http://127.0.0.1:3080/?token=PART'), undefined)
+  const two = 'dsh web: http://127.0.0.1:3080/?token=FIRST_AAAAAAAA\nnoise\ndsh web: http://127.0.0.1:3080/?token=SECOND_BBBBBBB\n'
+  assert.equal(findWebUrlInLog(two), 'http://127.0.0.1:3080/?token=SECOND_BBBBBBB')
+  assert.equal(findWebUrlInLog('no dsh web here\n'), undefined)
 })

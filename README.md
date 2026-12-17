@@ -55,7 +55,7 @@
 | `portInUse(port?)` | TCP 连一次判端口是否被监听 |
 | `waitPortFree(maxWaitMs?)` | 轮询直到端口空闲（默认上限 300000ms），超时返回 `false` |
 
-`spawnWeb` 的行为细节（源码语义）：`cwd` = 传入 workspace，`stdio` 全 `pipe`，子进程 stdout/stderr 会**同时转发到本进程 stderr + 落盘**；env 注入 `NODE_USE_ENV_PROXY=1`；仅当命令首项是 `npx` 时启用 `shell`。子进程 stdout 中匹配到 `dsh web: <url>` 时，会把该 URL 写入 `<DSH_HOME>/.web-url`（供登录脚本读取）。
+`spawnWeb` 的行为细节（源码语义）：`cwd` = 传入 workspace；优先把 `<DSH_HOME>/.watch-web.log` 的 fd 直接继承给子进程（`detached`，父死 web 仍可活），打不开时退回 `pipe`；env 注入 `NODE_USE_ENV_PROXY=1`；仅当命令首项是 `npx` 时启用 `shell`。认证 URL 捕获**只认本次 spawn 基线之后追加的完整行**（fd 模式轮询新字节、pipe 模式跨 chunk 拼行），写入 `<DSH_HOME>/.web-url` 的新 token——绝不拿上一进程的旧行顶替。
 
 ## 快速开始
 
@@ -121,7 +121,7 @@ tail -20 "$DSH_HOME/.watch-events.log"; echo ---; tail -5 "$DSH_HOME/.watch-web.
 # ① 跑的是哪个构建  → 事件行文案自带版本指纹（`runtime 就绪 v5（HMR 实测轮次3）`）；更可靠的是比 lib/index.js 的 mtime 与进程启动时间
 # ② 谁发起          → 取不到 caller（本插件不记调用者）；spawn 由 sentinel/guardian 触发，用进程树与消费方日志回溯
 # ③ 断在哪一段      → 事件日志**末尾没有就绪行** = 插件没装载；`.watch-web.log` 有 web 的启动栈/退出 = 子进程起来了但自己崩了；`bin` 未发现时宿主 logger 报「web 启动命令为空」
-# ④ 结果质量        → `.web-url` 有没有被更新（捕获到认证 URL = web 真起来了）；`spawnWeb` 返回 null 即「没拉起来」
+# ④ 结果质量        → `.web-url` 的 token 必须与本次 spawn 后日志新打印的 `dsh web:` 完整行一致（mtime 前进不够）；`spawnWeb` 返回 null 即「没拉起来」
 # ⑤ 耗时与预算      → 无 durationMs 字段；预算语义在代码常量里：`killWeb` 确认窗口 12×500ms、`waitPortFree` 默认上限 300000ms、`netstat` 超时 5000ms、`powershell` 超时 8000ms
 ```
 
@@ -151,11 +151,11 @@ tail -20 "$DSH_HOME/.watch-events.log"; echo ---; tail -5 "$DSH_HOME/.watch-web.
 npm test        # = node --test "tests/*.test.mjs"（跑 lib/ 产物，需先 npm run build）
 ```
 
-**22 例离线测试全部通过**（`# pass 22 / # fail 0`）：
+**29 例离线测试全部通过**（`# pass 29 / # fail 0`）：
 
 | 文件 | 覆盖 |
 |------|------|
-| `tests/pure.test.mjs` | 纯决策层：`binCandidates`（顺序固定；`dshHome` 空串回落 cwd 且不产出相对路径）、`discoverBin`（config 覆盖优先——路径不存在也照用；跟随 `argv[1]`；`argv[1]` 非 `bin.js`/不存在 → 走兜底；候选全不存在 → **空串**，未发现必须可辨识；兜底按顺序取第一个存在的）、`buildLaunchCmd`（显式配置优先且**返回拷贝**；正常路径 `[execPath, --expose-internals, bin, --profile, <profile>, --no-open]`；**bin 未发现 → 空数组**，不拼一条必然失败的命令）、`parsePortOwner`（取 LISTENING 行 pid；空输出/无匹配/端口不符/非 LISTENING/畸形 pid → `null`；**「不知道」与「知道」可区分**——`null` 与 `0` 不得混淆）、`isDshWebCommandLine`（bin.js + web profile / `@deepseek-ai/dsh` 判是；空输出/无关进程/非 web profile 判否；**文档化 quirk**——`bin\.js` 是子串匹配，`mybin.js` 也算，语义故意未收紧） |
+| `tests/pure.test.mjs` | 纯决策层：`binCandidates`、`discoverBin`、`buildLaunchCmd`、`parsePortOwner`、`isDshWebCommandLine` 的边界与退化路径；`findWebUrlInLog` 锁住**基线之后追加的完整行**（旧进程 token 不复活；半截 token 不写盘；同段取最后一条完整行） |
 | `tests/contract.test.mjs` | 契约与仓库卫生：入口导出 `name`/`inject`/`apply` 且 `inject` 为空（底座不消费其它服务）；**启动命令现算**——`apply` 顶层不得出现 `const launchCmd =` 快照、`launchCmd` getter 必须经 `launchFor(bin)`；**尸体样本**（修前的顶层快照写法必须被检测器抓到）；观测不反噬（坏路径不抛、正常路径落一行带时间戳与流向、日志有界 >2MB 截半）；tests 目录不残留临时夹具 |
 
 **无网络依赖、无真实外部服务依赖**：需要 Windows 命令（`netstat` / `powershell`）的路径由纯函数以**文本样本**覆盖，不真跑进程；`spawn`/`kill` 只在生产路径上发生。

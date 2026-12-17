@@ -20,7 +20,7 @@ import { spawn, execFile, type ChildProcess } from 'node:child_process'
 import { existsSync, writeFileSync, mkdirSync, appendFileSync, statSync, truncateSync, openSync, closeSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import net from 'node:net'
-import { buildLaunchCmd, discoverBin, isDshWebCommandLine, parsePortOwner } from './pure.ts'
+import { buildLaunchCmd, discoverBin, findWebUrlInLog, isDshWebCommandLine, parsePortOwner } from './pure.ts'
 
 const WEB_LOG_MAX_BYTES = 2 * 1024 * 1024
 
@@ -256,6 +256,13 @@ export function apply(ctx: Context, config: Config): void {
         // fd 打不开时退回管道：功能可用，但旧耦合随之回来（严格优于起不来服务）。
         const logFd = openWebLogFd(dshHome)
         const piped = logFd === null
+        // 2026-12-17：日志按 fd 追加、跨重启保留。必须在 spawn 前记下旧内容基线，
+        // 补抓 token 只读基线之后的追加字节——否则第一次轮询会抓到上一进程的旧 token。
+        let webLogBaseline = 0
+        if (!piped) {
+          try { webLogBaseline = statSync(join(dshHome || process.cwd(), '.watch-web.log')).size } catch { webLogBaseline = 0 }
+        }
+        let pipeUrlTail = ''
         try {
           const env = { ...process.env, NODE_USE_ENV_PROXY: '1' }
           child = spawn(cmd[0] ?? 'node', cmd.slice(1), {
@@ -286,12 +293,12 @@ export function apply(ctx: Context, config: Config): void {
               const file = join(dshHome || process.cwd(), '.watch-web.log')
               if (!existsSync(file)) return false
               const size = statSync(file).size
-              const start = Math.max(0, size - 64 * 1024)
+              const start = Math.min(webLogBaseline, size)
+              if (size <= start) return false
               const fd = openSync(file, 'r')
               const buf = Buffer.alloc(size - start)
               try { readSync(fd, buf, 0, buf.length, start) } finally { closeSync(fd) }
-              const hits = [...buf.toString('utf8').matchAll(/dsh web:\s*(\S+)/g)]
-              const url = hits.length > 0 ? hits[hits.length - 1]?.[1] : undefined
+              const url = findWebUrlInLog(buf.toString('utf8'))
               if (!url) return false
               mkdirSync(dshHome, { recursive: true })
               writeFileSync(join(dshHome, '.web-url'), url, 'utf8')
@@ -311,10 +318,10 @@ export function apply(ctx: Context, config: Config): void {
         child.stdout?.on('data', (d: Buffer) => {
           // 捕获 web 打印的带 token 认证 URL（dsh web: http://.../?token=...）→ 写 .web-url 供登录脚本/爱丽丝读取
           try {
-            const text = d.toString('utf8')
-            const m = /dsh web:\s*(\S+)/.exec(text)
-            if (m?.[1]) {
-              const url = m[1]
+          pipeUrlTail += d.toString('utf8')
+          const url = findWebUrlInLog(pipeUrlTail)
+          if (url !== undefined) {
+            pipeUrlTail = ''
               mkdirSync(dshHome, { recursive: true })
               writeFileSync(join(dshHome, '.web-url'), url, 'utf8')
               logger.info('已捕获 web 认证 URL -> ' + join(dshHome, '.web-url'))
